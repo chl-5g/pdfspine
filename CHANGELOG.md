@@ -11,6 +11,115 @@ feature-complete, but the public API and on-disk formats may still change.
 
 ## [Unreleased]
 
+### Added
+
+- Fuzzing covers the content, filter and CMap layers: new `fuzz_content`
+  (content bytes in a minimal PDF shell → tokenize → interpret → TextPage →
+  tables), `fuzz_filters` (every decoder, predictors, chains) and `fuzz_cmap`
+  targets, and a daily `fuzz` workflow (`.github/workflows/fuzz.yml`) over all
+  six targets with a corpus persisted through `actions/cache` (seeds from
+  `fixtures/born`) and `-max_len` large enough for deep nesting; the CI smoke
+  passes `-max_len=65536`. The reproducers for the bounds listed under
+  Fixed are ordinary `cargo test` regression tests that rebuild their inputs
+  in code.
+
+### Fixed
+
+- **Deep syntactic nesting no longer overflows the stack.** The object parser
+  and the content-stream tokenizer descended once per `[` / `<<`, so ~20 000
+  `[` in an object body (`DocumentStore` open / object load) or ~100 000 in a
+  content stream (`get_text`, rendering, …) aborted the whole process with a
+  stack overflow — something no `catch_unwind` (ADR 0006) can contain. Array /
+  dictionary (and folded `N G obj`) nesting is now capped at `Limits::max_recursion_depth` (256, the
+  pinned PRD §9.6.2 default that already documented "dict/array nesting"):
+  past it the object parser returns `LimitExceeded(RecursionDepth)` (the object
+  is unreadable, the rest of the document still opens; `Parser::with_max_depth`
+  overrides the cap), and the content tokenizer skips the over-deep operand,
+  records a `NestingTooDeep` token issue (`content_nesting_too_deep` in
+  `Page.get_paint_profile()` diagnostics) and keeps interpreting. Other
+  content-driven recursion is bounded as well: self-referencing / shared
+  stitching functions (`/FunctionType 3`, depth 16 and 4096 definitions per
+  function), shared `/VE` visibility expressions (1024 nodes), Type 1
+  `callsubr` (64 levels) and `seac` (4 levels) in the renderer, the XY-cut
+  region partition (64 levels), and outline, name-tree and number-tree walks
+  (`get_toc`, `Document.outline`, named destinations, embedded files, page
+  labels), which now visit each node once — a self-referencing outline item
+  used to expand into ~2^200 entries.
+
+- **Extreme text-state / CTM values no longer panic or allocate gigabytes in
+  layout.** The column-gutter histogram sized its bin vector from the page's
+  glyph extent, which content controls: `1e30 Tz` (or a `Tm` / font size of
+  similar magnitude) panicked with `capacity overflow`, `1e8 Tz` allocated
+  ~60 MB per page, and a glyph placed at x ≈ −2·10⁹ allocated ~8 GB. The
+  histogram is now capped at 65 536 one-point bins (wider regions get
+  proportionally wider bins; ISO 32000 pages are at most 14 400 pt wide) and
+  is filled through a difference array (O(glyphs + bins) however wide a glyph
+  is), and a non-finite extent disables gutter detection. The two quadratic
+  layout passes are bounded too: baseline clustering switches from its exact
+  first-match scan to nearest-cluster matching after 2·10⁹ comparisons, and
+  super/subscript reattachment stops after 10⁹ steps — both far above any real
+  page, so ordinary pages are laid out exactly as before.
+
+- **Form XObject fan-out is bounded by a per-page work budget.** The Form
+  cycle guard only stopped cycles, not shared forms: a 2 KB file whose forms
+  each call the next one 10 times grew 10× per level (7 levels: 7.6 s and
+  807 MB for one page; 8 levels: ~10× that). Interpretation now draws on a
+  per-page budget, `Limits::max_page_content_ops` (default 25,000,000 content
+  tokens — ~80 MB of decoded page content — with each Form XObject / Type 3
+  glyph-procedure invocation costing an extra
+  `Limits::CONTENT_INVOCATION_COST` = 64) and
+  `Limits::max_page_content_items` (default 5,000,000 glyphs + paths +
+  images). When either runs out the page's interpretation stops, keeps what it
+  produced, and sets the new `InterpretResult::truncated` flag. The budget is
+  fresh for every page; rendering shares one budget between the page content
+  and the Type 3 glyph procedures it replays (new
+  `ContentInterpreter::run_page_render_budgeted` /
+  `pdf_text::interpret_page_render_budgeted` / `pdf_text::ContentBudget`),
+  `Page.get_paint_profile()` charges the same budget (diagnostic
+  `content_work_budget_exceeded`), and the image-only-page check behind
+  `get_pixmap` follows at most 4096 `Do`s. The busiest fixture page uses
+  under 1 % of either budget; the 7-level file now stops after ~1.5 s with
+  300 000 glyphs, and deeper fan-out costs no more.
+
+- **Lattice table detection no longer explodes on rulings that never close a
+  cell.** `find_tables()` (default `lines` strategy) searched every corner ×
+  bottom × right candidate against every edge — O(N⁵) for N rules: N long
+  vertical rules plus N short horizontal rules that never meet them took 3.1 s
+  at N = 120 and ~1.5–2 minutes at N = 240, for zero tables (chart grids,
+  scales and barcodes look like this); it now takes ~1 ms. Each grid line
+  now gets a sorted reach index and only real intersections are visited; the
+  result — cells and their order — is identical to the exhaustive search
+  (checked against it on random rule sets and on every fixture page), at
+  near-linear cost. A work bound of
+  2·10⁷ candidate checks remains as a backstop: past it the page reports no
+  `lines` tables (that strategy never falls back to text clustering) and the
+  new `TableFinder::lattice_abandoned` flag is set.
+
+- **`Limits::max_file_size`, `max_total_decompressed` and `max_decode_ratio`
+  are enforced.** They were declared (PRD §9.6.2) but never checked; only the
+  1 GiB single-stream cap was. Opening a file larger than `max_file_size`
+  (4 GiB) now fails with `LimitExceeded(FileSize)`.
+  `DocumentStore::decode_stream` charges the first decode of every distinct non-image stream against
+  `max_total_decompressed` (4 GiB; repeat decodes of the same stream are free,
+  image XObjects are exempt — see the field docs) and fails past it with
+  `LimitExceeded(TotalDecompressed)`. Flate and LZW check `max_decode_ratio`
+  (200:1) incrementally, and the whole filter chain is checked after each
+  step, but only once the output passes `Limits::decode_ratio_floor()` — a
+  quarter of `max_decompressed_stream`, 256 MiB by default — because real
+  streams are routinely more compressible than 200:1 (a fixture form carries a
+  25 MB stream at 320:1). Python raises `PdfLimitError` for all three.
+
+- **Text and table extraction no longer surface Rust panics as
+  `PanicException`.** `get_text`, `get_textpage`, `search_for` and
+  `find_tables` contain a panic raised while interpreting or laying out
+  malformed content at the `pdf-api` boundary (ADR 0006, now extended to text
+  and tables) and raise `PdfUnsupportedError` (an `Exception`) instead of
+  PyO3's `PanicException` (a `BaseException` that `except Exception` misses).
+  New fallible Rust entry points `pdf_api::try_textpage`, `try_get_text`,
+  `try_search` and `try_page_find_tables`; the infallible ones are unchanged.
+  This cannot contain a stack overflow (an abort) — that is what the nesting
+  caps above are for.
+
 ## [0.12.0] — 2026-10-03
 
 ### Added
